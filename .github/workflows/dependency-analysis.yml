@@ -38,7 +38,8 @@ jobs:
           input_timestamp=$(date -d "$DUE_DATE" +%s)
 
           # Setup vars
-          ERROR_LOG="error_log.txt"
+          # Outside the checkout: a PR could otherwise commit a file or a symlink under the same name
+          ERROR_LOG="$RUNNER_TEMP/error_log.txt"
           touch "$ERROR_LOG"
           FORCE_FAIL="false"
           ENFORCEMENT="false"
@@ -138,7 +139,7 @@ jobs:
 
           # A Python project declaring dependencies needs a uv.lock, next to it or at its uv workspace root.
           # A pyproject.toml holding only tool settings (ruff, pytest) has nothing to lock.
-          mapfile -t PY_FILES < <(find ./ -type f -name "pyproject.toml" -not -path "*/.venv/*" -not -path "*/node_modules/*" -not -path "*/vendor/*")
+          mapfile -d '' -t PY_FILES < <(find ./ -type f -name "pyproject.toml" -not -path "*/.venv/*" -not -path "*/node_modules/*" -not -path "*/vendor/*" -print0)
           for PY_FILE in "${PY_FILES[@]}"; do
             PY_DIR=$(dirname "$PY_FILE")
             echo "[INFO] - Scanning $PY_FILE"
@@ -155,8 +156,9 @@ jobs:
 
           # Check blacklist
           echo "[INFO] - Scan manifests for blacklisted dependencies"
-          # Each list is fetched only when its ecosystem has a lockfile here: this repository holds
-          # none, so a PR that adds a list does not fetch it from main before it exists there.
+          # Each list is fetched only when the scanned repository has a lockfile of its ecosystem. security-tools
+          # has none, so its own PR that adds a list does not fetch it from main before it exists there.
+          # Lists land outside the checkout, where a file committed under the same name cannot replace them.
           BLOCKLIST_URL="https://raw.githubusercontent.com/centreon/security-tools/main/blacklist"
 
           # A compromised package always breaks the run, regardless of the enforcement date
@@ -166,56 +168,80 @@ jobs:
             FORCE_FAIL="true"
           }
 
-          LOCKFILES=($(find ./ -type f -name "pnpm-lock.yaml"))
+          mapfile -d '' -t LOCKFILES < <(find ./ -type f -name "pnpm-lock.yaml" -print0)
           if [ ${#LOCKFILES[@]} -gt 0 ]; then
-            DEP_LIST="compromised-packages-npm.txt"
-            wget "$BLOCKLIST_URL/$DEP_LIST"
+            DEP_LIST="$RUNNER_TEMP/compromised-packages-npm.txt"
+            wget -nv -O "$DEP_LIST" "$BLOCKLIST_URL/compromised-packages-npm.txt"
 
             # "name:version" lines become "name@version" fixed strings, matched in a single grep per lockfile
-            IOC_PATTERNS="ioc-patterns.txt"
+            IOC_PATTERNS="$RUNNER_TEMP/ioc-patterns.txt"
             { grep -vE '^[[:space:]]*(#|$)' "$DEP_LIST" || true; } | sed 's/:/@/' > "$IOC_PATTERNS"
             echo "[INFO] - Loaded $(wc -l < "$IOC_PATTERNS") npm IOC"
+            # An empty list would match nothing: fail rather than pass every lockfile
+            if [ ! -s "$IOC_PATTERNS" ]; then
+              echo "[ERROR] - The npm blocklist is empty"
+              exit 1
+            fi
 
             for LOCKFILE in "${LOCKFILES[@]}"; do
               echo "[INFO] - Testing manifest $LOCKFILE"
+              # grep exits 1 on no match, 2 on an error: only the error fails the step
+              MATCHES="$RUNNER_TEMP/npm-matches.txt"
+              grep -oF -f "$IOC_PATTERNS" "$LOCKFILE" > "$MATCHES" || [ $? -eq 1 ]
               while read -r MATCH; do
                 report_match "${MATCH%@*}:${MATCH##*@}" "$LOCKFILE"
-              done < <(grep -oF -f "$IOC_PATTERNS" "$LOCKFILE" | sort -u)
+              done < <(sort -u "$MATCHES")
             done
           fi
 
-          mapfile -t UV_LOCKFILES < <(find ./ -type f -name "uv.lock" -not -path "*/.venv/*" -not -path "*/node_modules/*" -not -path "*/vendor/*")
+          # Symlinks count: a symlinked uv.lock passes the lockfile rule above, so it is scanned too
+          mapfile -d '' -t UV_LOCKFILES < <(find ./ \( -type f -o -type l \) -name "uv.lock" -not -path "*/.venv/*" -not -path "*/node_modules/*" -print0)
           if [ ${#UV_LOCKFILES[@]} -gt 0 ]; then
-            PYPI_LIST="compromised-packages-pypi.txt"
-            wget "$BLOCKLIST_URL/$PYPI_LIST"
-            echo "[INFO] - Loaded $({ grep -vcE '^[[:space:]]*(#|$)' "$PYPI_LIST" || true; }) PyPI IOC"
+            PYPI_LIST="$RUNNER_TEMP/compromised-packages-pypi.txt"
+            wget -nv -O "$PYPI_LIST" "$BLOCKLIST_URL/compromised-packages-pypi.txt"
 
             for LOCKFILE in "${UV_LOCKFILES[@]}"; do
               echo "[INFO] - Testing manifest $LOCKFILE"
               # uv.lock puts name and version on separate lines of each [[package]] table, so the pairs are
-              # rebuilt, then joined with the list. Names compare PEP 503 normalised.
-              while read -r MATCH; do
-                report_match "$MATCH" "$LOCKFILE"
-              done < <(awk '
+              # rebuilt, then joined with the list. Names compare PEP 503 normalised. awk writes to a file so
+              # that its exit status reaches set -e: an empty or malformed list fails the step.
+              MATCHES="$RUNNER_TEMP/pypi-matches.txt"
+              awk '
                 function norm(s) { s = tolower(s); gsub(/[-_.]+/, "-", s); return s }
-                NR == FNR {
-                  sub(/\r$/, "")
+                function value(v) { v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); gsub(/["\047]/, "", v); return v }
+                { sub(/\r$/, "") }
+                FILENAME == ARGV[1] {
                   if ($0 ~ /^[[:space:]]*(#|$)/) next
                   gsub(/[[:space:]]/, "")
+                  if ($0 !~ /^[A-Za-z0-9._-]+:[A-Za-z0-9.!+_-]+$/) {
+                    print "[ERROR] - Malformed PyPI blocklist line: " $0 > "/dev/stderr"
+                    bad = 1
+                    next
+                  }
                   sep = index($0, ":")
-                  if (sep) blocked[norm(substr($0, 1, sep - 1)) ":" substr($0, sep + 1)] = 1
+                  blocked[norm(substr($0, 1, sep - 1)) ":" substr($0, sep + 1)] = 1
+                  loaded++
                   next
                 }
-                /^\[\[package\]\]/ { in_pkg = 1; name = ""; version = ""; next }
-                /^\[/ { in_pkg = 0; next }
-                in_pkg && /^name = "/ { name = $3; gsub(/"/, "", name) }
-                in_pkg && /^version = "/ { version = $3; gsub(/"/, "", version) }
+                /^[[:space:]]*\[\[[[:space:]]*package[[:space:]]*\]\]/ { in_pkg = 1; name = ""; version = ""; next }
+                /^[[:space:]]*\[/ { in_pkg = 0; next }
+                in_pkg && /^[[:space:]]*["\047]?name["\047]?[[:space:]]*=/ { name = value() }
+                in_pkg && /^[[:space:]]*["\047]?version["\047]?[[:space:]]*=/ { version = value() }
                 in_pkg && name != "" && version != "" {
                   pair = norm(name) ":" version
                   if (pair in blocked) print pair
                   in_pkg = 0
                 }
-              ' "$PYPI_LIST" "$LOCKFILE" | sort -u)
+                END {
+                  if (bad || loaded == 0) {
+                    print "[ERROR] - The PyPI blocklist is empty or malformed" > "/dev/stderr"
+                    exit 2
+                  }
+                }
+              ' "$PYPI_LIST" "$LOCKFILE" > "$MATCHES"
+              while read -r MATCH; do
+                report_match "$MATCH" "$LOCKFILE"
+              done < <(sort -u "$MATCHES")
             done
           fi
 
@@ -238,7 +264,7 @@ jobs:
         with:
           recreate: true
           ignore_empty: true
-          path: "error_log.txt"
+          path: ${{ runner.temp }}/error_log.txt
 
       - name: Fail job if previous step failed
         if: env.fail_the_build == 'true'
