@@ -140,6 +140,8 @@ jobs:
           # A Python project declaring dependencies needs a uv.lock, next to it or at its uv workspace root.
           # A pyproject.toml holding only tool settings (ruff, pytest) has nothing to lock.
           mapfile -d '' -t PY_FILES < <(find ./ -type f -name "pyproject.toml" -not -path "*/.venv/*" -not -path "*/node_modules/*" -not -path "*/vendor/*" -print0)
+          # set -e does not see a process substitution: wait collects find's exit status
+          wait $!
           for PY_FILE in "${PY_FILES[@]}"; do
             PY_DIR=$(dirname "$PY_FILE")
             echo "[INFO] - Scanning $PY_FILE"
@@ -168,7 +170,22 @@ jobs:
             FORCE_FAIL="true"
           }
 
-          mapfile -d '' -t LOCKFILES < <(find ./ -type f -name "pnpm-lock.yaml" -print0)
+          # Symlinked lockfiles count (package managers follow them), but only to a regular file inside the
+          # checkout: a link to a device would hang the scan, one outside the checkout locks nothing here
+          function lockfile_target() {
+            local target
+            target=$(realpath -e -- "$1" 2>/dev/null) || return 1
+            # pwd -P: realpath returns the physical path, and the workspace may sit behind a symlink
+            [[ "$target" == "$(pwd -P)"/* && -f "$target" ]] || return 1
+            printf '%s' "$target"
+          }
+          function report_unresolved() {
+            echo "[ERROR] - $1 does not resolve to a file inside the repository" | tee -a "$ERROR_LOG"
+            FORCE_FAIL="true"
+          }
+
+          mapfile -d '' -t LOCKFILES < <(find ./ \( -type f -o -type l \) -name "pnpm-lock.yaml" -print0)
+          wait $!
           if [ ${#LOCKFILES[@]} -gt 0 ]; then
             DEP_LIST="$RUNNER_TEMP/compromised-packages-npm.txt"
             wget -nv -O "$DEP_LIST" "$BLOCKLIST_URL/compromised-packages-npm.txt"
@@ -185,30 +202,40 @@ jobs:
 
             for LOCKFILE in "${LOCKFILES[@]}"; do
               echo "[INFO] - Testing manifest $LOCKFILE"
-              # grep exits 1 on no match, 2 on an error: only the error fails the step
+              if ! TARGET=$(lockfile_target "$LOCKFILE"); then report_unresolved "$LOCKFILE"; continue; fi
+              # grep exits 1 on no match, 2 on an error: only the error fails the step. -a: a NUL byte would
+              # otherwise turn the output into "binary file matches" and drop the match.
               MATCHES="$RUNNER_TEMP/npm-matches.txt"
-              grep -oF -f "$IOC_PATTERNS" "$LOCKFILE" > "$MATCHES" || [ $? -eq 1 ]
+              grep -aoF -f "$IOC_PATTERNS" "$TARGET" > "$MATCHES" || [ $? -eq 1 ]
               while read -r MATCH; do
                 report_match "${MATCH%@*}:${MATCH##*@}" "$LOCKFILE"
               done < <(sort -u "$MATCHES")
             done
           fi
 
-          # Symlinks count: a symlinked uv.lock passes the lockfile rule above, so it is scanned too
-          mapfile -d '' -t UV_LOCKFILES < <(find ./ \( -type f -o -type l \) -name "uv.lock" -not -path "*/.venv/*" -not -path "*/node_modules/*" -print0)
+          # *.py.lock: the uv.lock format, written by uv lock --script for a PEP 723 script
+          mapfile -d '' -t UV_LOCKFILES < <(find ./ \( -type f -o -type l \) \( -name "uv.lock" -o -name "*.py.lock" \) -not -path "*/.venv/*" -not -path "*/node_modules/*" -print0)
+          wait $!
           if [ ${#UV_LOCKFILES[@]} -gt 0 ]; then
             PYPI_LIST="$RUNNER_TEMP/compromised-packages-pypi.txt"
             wget -nv -O "$PYPI_LIST" "$BLOCKLIST_URL/compromised-packages-pypi.txt"
 
             for LOCKFILE in "${UV_LOCKFILES[@]}"; do
               echo "[INFO] - Testing manifest $LOCKFILE"
+              if ! TARGET=$(lockfile_target "$LOCKFILE"); then report_unresolved "$LOCKFILE"; continue; fi
               # uv.lock puts name and version on separate lines of each [[package]] table, so the pairs are
               # rebuilt, then joined with the list. Names compare PEP 503 normalised. awk writes to a file so
               # that its exit status reaches set -e: an empty or malformed list fails the step.
               MATCHES="$RUNNER_TEMP/pypi-matches.txt"
               awk '
                 function norm(s) { s = tolower(s); gsub(/[-_.]+/, "-", s); return s }
-                function value(v) { v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); gsub(/["\047]/, "", v); return v }
+                # The first quoted string after =, so a trailing "# comment" does not stick to the value
+                function value(v) {
+                  v = $0; sub(/^[^=]*=[[:space:]]*/, "", v)
+                  if (match(v, /^"[^"]*"|^\047[^\047]*\047/)) v = substr(v, 2, RLENGTH - 2)
+                  else sub(/[[:space:]]*(#.*)?$/, "", v)
+                  return v
+                }
                 { sub(/\r$/, "") }
                 FILENAME == ARGV[1] {
                   if ($0 ~ /^[[:space:]]*(#|$)/) next
@@ -238,7 +265,7 @@ jobs:
                     exit 2
                   }
                 }
-              ' "$PYPI_LIST" "$LOCKFILE" > "$MATCHES"
+              ' "$PYPI_LIST" "$TARGET" > "$MATCHES"
               while read -r MATCH; do
                 report_match "$MATCH" "$LOCKFILE"
               done < <(sort -u "$MATCHES")
