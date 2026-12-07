@@ -7,16 +7,18 @@
 #
 # Matched against every uv.lock by the dependency-analysis workflow.
 #
-# Source of truth: the OSV advisory named above each entry
-# (https://osv.dev/vulnerability/<ID>), which lists the exact versions.
+# Source of truth: the advisory named above each entry
+# (https://osv.dev/vulnerability/<ID>). Take the versions from an advisory
+# that lists them one by one, not from one stated as a range.
 # Last updated: December 2026
 #
 # MAINTAINING THIS LIST:
 # - Add a version only once an OSV (MAL-, PYSEC-) or GHSA advisory lists it,
 #   and name that advisory in the comment above the entry
 # - Format: one package:version per line
-# - Names are compared after PEP 503 normalisation (case and runs of - _ .
-#   are ignored), versions exactly as uv writes them in uv.lock
+# - Names are compared after PEP 503 normalisation (case is ignored and any
+#   run of - _ . counts as one -), versions exactly as uv writes them
+# - No trailing comment on an entry line: a malformed line fails the scan
 # - Lines starting with # are comments and will be ignored
 #
 # Only remove packages once you have verified they should not be on this list
@@ -54,7 +56,7 @@ lightning:2.6.3
 # 2026-05 - mistralai, Mini Shai-Hulud (GHSA-wx9m-wx4f-4cmg)
 mistralai:2.4.6
 
-# 2026-05 - guardrails-ai, Mini Shai-Hulud (PYSEC-2026-206)
+# 2026-05 - guardrails-ai, Mini Shai-Hulud (GHSA-xmpw-2vmm-p4p6)
 guardrails-ai:0.10.1
 
 # 2026-05 - durabletask, compromised maintainer account (MAL-2026-4174)
@@ -62,9 +64,14 @@ durabletask:1.4.1
 durabletask:1.4.2
 durabletask:1.4.3
 
-# 2026-06 - Miasma "Hades" wave, 19 packages (OSV MAL-2026-5274 to MAL-2026-5299,
-# GHSA-298x-3jqf-3wvc, GHSA-2cv2-jjxv-85fg, GHSA-jwjq-c2gw-w78m,
-# GHSA-m6xr-c2x3-g93f, GHSA-qmjc-65wp-7v34)
+# 2026-06 - Miasma "Hades" wave, 19 packages, one OSV advisory each:
+# bramin MAL-2026-5280, cmd2func MAL-2026-5290, coolbox MAL-2026-5295,
+# dynamo-release MAL-2026-5274, executor-engine MAL-2026-5298,
+# executor-http MAL-2026-5281, funcdesc MAL-2026-5300, magique MAL-2026-5296,
+# magique-ai MAL-2026-5294, mrbios MAL-2026-5282, napari-ufish MAL-2026-5275,
+# nucbox MAL-2026-5276, okite MAL-2026-5283, pantheon-agents MAL-2026-5299,
+# pantheon-toolsets MAL-2026-5277, spateo-release MAL-2026-5278,
+# synago MAL-2026-5284, ufish MAL-2026-5285, uprobe MAL-2026-5279
 bramin:0.0.2
 bramin:0.0.3
 bramin:0.0.4
